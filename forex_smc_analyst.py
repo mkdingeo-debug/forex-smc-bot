@@ -330,13 +330,19 @@ def enviar_latido() -> None:
         print(f"[Aviso] Error actualizando el latido: {exc}")
 
 
-def existe_senal_abierta(simbolo: str) -> bool:
-    """Antes de guardar una señal nueva, revisa si YA hay una señal de este
-    mismo símbolo (de este bot) que sigue abierta (sin resultado, o con
-    resultado 'en_curso'). Si la hay, no se guarda una nueva — esto evita
-    crear señales duplicadas cada vez que el análisis vuelve a dar el mismo
-    plan de trading porque el mercado no se movió lo suficiente entre una
-    corrida y la siguiente."""
+def existe_senal_abierta(simbolo: str, report=None) -> bool:
+    """Devuelve True si NO hay que guardar una señal nueva de este símbolo.
+
+    Dos casos (v2, 3-dic-2026):
+      1) La última señal del símbolo sigue abierta (sin resultado o 'en_curso').
+         (Regla original de 19-sep-2026.)
+      2) Ese MISMO plan ya se guardó antes: misma dirección y misma entrada,
+         aunque ya esté cerrado (ganadora, perdedora o invalidada). Antes, al
+         cerrarse un plan, la hora siguiente el bot lo guardaba de nuevo como
+         si fuera nuevo (misma entrada, solo cambiaba un poco el stop por el
+         ATR) y cada copia sumaba al historial. El reporte por Telegram
+         sigue saliendo igual cada hora; esto solo evita duplicar el registro.
+    Si se pasa 'report', se usa para comparar el plan; sin él solo aplica 1)."""
     if not SUPABASE_URL or not SUPABASE_SERVICE_ROLE_KEY:
         return False
     try:
@@ -345,9 +351,9 @@ def existe_senal_abierta(simbolo: str) -> bool:
             params={
                 "bot": f"eq.{BOT_NAME}",
                 "simbolo": f"eq.{simbolo}",
-                "select": "id,resultados(resultado)",
+                "select": "id,direccion,entrada,resultados(resultado)",
                 "order": "enviado_en.desc",
-                "limit": 1,
+                "limit": 20,
             },
             headers={
                 "apikey": SUPABASE_SERVICE_ROLE_KEY,
@@ -359,13 +365,30 @@ def existe_senal_abierta(simbolo: str) -> bool:
         filas = resp.json()
         if not filas:
             return False
+
+        # Caso 1: la señal más reciente sigue abierta.
         resultados_previos = filas[0].get("resultados") or []
         if isinstance(resultados_previos, dict):  # embed 1 a 1 llega como objeto
             resultados_previos = [resultados_previos]
         estado_actual = resultados_previos[0]["resultado"] if resultados_previos else None
-        return estado_actual in (None, "en_curso")
+        if estado_actual in (None, "en_curso"):
+            return True
+
+        # Caso 2: el mismo plan ya fue guardado antes (aunque esté cerrado).
+        tp = getattr(report, "trade_plan", None) if report is not None else None
+        if tp is not None:
+            direccion = "long" if report.bias == "alcista" else "short"
+            entrada = (tp.entry_low + tp.entry_high) / 2
+            for f in filas:
+                try:
+                    e_prev = float(f.get("entrada"))
+                except (TypeError, ValueError):
+                    continue
+                if f.get("direccion") == direccion and abs(e_prev - entrada) <= abs(entrada) * 1e-4:
+                    return True
+        return False
     except Exception as exc:
-        print(f"[Aviso] No se pudo revisar si ya había una señal abierta de {simbolo}: {exc}")
+        print(f"[Aviso] No se pudo revisar si ya había una señal de {simbolo}: {exc}")
         # Ante la duda, no bloqueamos el guardado (mejor una duplicada
         # ocasional que perder una señal real por un error de red).
         return False
@@ -378,8 +401,8 @@ def guardar_senal_supabase(symbol: str, report, audio_url=None, verificar_abiert
     if tp is None:
         return
     # verificar_abierta=False solo cuando ya se revisó justo antes.
-    if verificar_abierta and existe_senal_abierta(symbol):
-        print(f"[Aviso] Ya hay una señal abierta de {symbol}, no se guarda una duplicada.")
+    if verificar_abierta and existe_senal_abierta(symbol, report):
+        print(f"[Aviso] {symbol}: señal abierta o mismo plan ya registrado, no se guarda una duplicada.")
         return
     direccion = "long" if report.bias == "alcista" else "short"
     entrada = (tp.entry_low + tp.entry_high) / 2
@@ -1179,7 +1202,7 @@ def publicar_reporte(symbol: str, text: str, report, use_telegram: bool) -> None
         send_telegram_message(text)
     if report.trade_plan is None:
         return
-    senal_nueva = not existe_senal_abierta(symbol)
+    senal_nueva = not existe_senal_abierta(symbol, report)
     audio_url = None
     print(f"[Audio] {symbol} tiene plan de trading, generando explicación hablada...")
     audio = generar_audio_explicacion(construir_explicacion_hablada(symbol, report))
@@ -1191,7 +1214,7 @@ def publicar_reporte(symbol: str, text: str, report, use_telegram: bool) -> None
     if senal_nueva:
         guardar_senal_supabase(symbol, report, audio_url, verificar_abierta=False)
     else:
-        print(f"[Aviso] Ya hay una señal abierta de {symbol}: no se guarda otra ni se sube su audio.")
+        print(f"[Aviso] {symbol}: señal abierta o mismo plan ya registrado: no se guarda otra ni se sube su audio.")
 
 
 def run_once(symbols: List[str], interval: str, outputsize: int, use_telegram: bool) -> None:
